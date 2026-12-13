@@ -14,6 +14,7 @@ use sweet_engine::{
 };
 
 mod ffi;
+mod romaji_table;
 pub use ffi::*;
 
 /// Key codes the Java side sends for keys that are not characters.
@@ -212,16 +213,18 @@ pub fn cancel_refine() {
     }
 }
 
-/// Points the per-user files at `files_dir` (the app's private storage)
-/// and loads the dictionary at `dict`. Returns whether it loaded.
+/// Settings can open before the keyboard loads the dictionary.
+fn set_files_dir(files_dir: &str) {
+    let base = Path::new(files_dir).join("sweet-ime");
+    paths::set_config_dir_override(base.clone());
+    paths::set_data_dir_override(base);
+    paths::set_cache_dir_override(Path::new(files_dir).join("cache").join("sweet-ime"));
+}
+
+/// Loads the dictionary at `dict`. Returns whether it loaded.
 pub fn init(dict: PathBuf, files_dir: &str) -> bool {
-    let _ = DICT_PATH.get_or_init(|| {
-        let base = Path::new(files_dir).join("sweet-ime");
-        paths::set_config_dir_override(base.clone());
-        paths::set_data_dir_override(base);
-        paths::set_cache_dir_override(Path::new(files_dir).join("cache").join("sweet-ime"));
-        dict
-    });
+    set_files_dir(files_dir);
+    let _ = DICT_PATH.set(dict);
     converter().is_some()
 }
 

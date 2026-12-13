@@ -23,10 +23,14 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.Settings;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Button;
@@ -42,6 +46,7 @@ import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
@@ -52,6 +57,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Locale;
 
 /**
  * The settings: a home page with the setup state, a try-it field and the
@@ -61,12 +67,15 @@ public final class SettingsActivity extends Activity {
     private static final String HOME = "";
     private static final String CONVERSION = "conversion";
     private static final String USER_DICTIONARY = "user_dictionary";
+    private static final String ROMAJI = "romaji";
     private static final String AI = "ai";
     private static final String LEARNING = "learning";
     private static final String KEYBOARD = "keyboard";
     private static final String THEME = "theme";
     private static final String ABOUT = "about";
     private static final int PICK_FONT = 1;
+    private static final int IMPORT_ROMAJI = 2;
+    private static final int EXPORT_ROMAJI = 3;
     /** The largest zenz download (the small model is about 380 MB). */
     private static final long MAX_MODEL_BYTES = 500L * 1024 * 1024;
 
@@ -95,6 +104,7 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        Native.setFilesDir(getFilesDir().getAbsolutePath());
         if (getActionBar() != null) getActionBar().hide();
         theme = Theme.of(this);
         engine = new Prefs.Engine(this);
@@ -220,6 +230,9 @@ public final class SettingsActivity extends Activity {
             case USER_DICTIONARY:
                 userDictionaryPage();
                 break;
+            case ROMAJI:
+                romajiPage();
+                break;
             case AI:
                 aiPage();
                 break;
@@ -315,6 +328,7 @@ public final class SettingsActivity extends Activity {
         list.setPadding(0, dp(6), 0, dp(6));
         entry(list, Icons.CONVERT, "変換", "ライブ変換・予測・英単語・絵文字など", CONVERSION);
         entry(list, Icons.CONVERT, "ユーザー辞書", "変換候補に出す単語を登録", USER_DICTIONARY);
+        entry(list, Icons.KEYBOARD, "ローマ字テーブル", "ローマ字とかなの対応を編集・読み込み", ROMAJI);
         aiSummary = entry(list, Icons.SPARKLE, "AI 変換", "", AI);
         learningSummary = entry(list, Icons.HISTORY, "学習とプライバシー", "", LEARNING);
         entry(list, Icons.KEYBOARD, "キーボード", "かな・英数フリック、キーの高さ、振動と音", KEYBOARD);
@@ -435,6 +449,235 @@ public final class SettingsActivity extends Activity {
             dialog.dismiss();
             refreshUserWords(list, path);
         });
+    }
+
+    private void romajiPage() {
+        header("ローマ字テーブル");
+        LinearLayout actions = card(null);
+        Button add = button("行を追加");
+        actions.addView(add);
+        Button files = tonalButton("インポート・エクスポート・初期化");
+        actions.addView(files);
+        actions.addView(text("行をタップすると編集・削除できます。同じ入力が複数あるときは下の行が優先されます。"
+                + "変更は次の入力開始時に反映されます。", 13, theme.subText));
+
+        LinearLayout table = card("入力 → 出力");
+        EditText search = new EditText(this);
+        search.setSingleLine(true);
+        search.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        search.setHint("ローマ字・かなで検索");
+        search.setTextColor(theme.text);
+        search.setHintTextColor(theme.subText);
+        table.addView(search);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        table.addView(list);
+        RomajiRows rows = new RomajiRows(list, search);
+        add.setOnClickListener(v -> editRomajiRule(rows, -1, ""));
+        files.setOnClickListener(v -> romajiActions());
+        search.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { rows.showMatches(0, RomajiRows.BATCH); }
+        });
+        rows.reload();
+    }
+
+    /** Only create views for a batch at a time, even for a large imported table. */
+    private final class RomajiRows {
+        static final int BATCH = 40;
+        final LinearLayout list;
+        final EditText search;
+        String[] table;
+        int limit = BATCH;
+
+        RomajiRows(LinearLayout list, EditText search) {
+            this.list = list;
+            this.search = search;
+        }
+
+        void reload() {
+            String tsv = Native.romajiTable();
+            table = tsv == null ? null : tsv.split("\n");
+            showMatches(0, limit);
+        }
+
+        void showMatches(int start, int maxRows) {
+            if (start == 0) list.removeAllViews();
+            limit = maxRows;
+            if (table == null) {
+                list.addView(text("ローマ字テーブルを読み込めませんでした", 14, theme.subText));
+                return;
+            }
+            String query = search.getText().toString().toLowerCase(Locale.ROOT);
+            for (int i = start; i < table.length; i++) {
+                String row = table[i];
+                if (!query.isEmpty() && !row.toLowerCase(Locale.ROOT).contains(query)) continue;
+                int index = i;
+                if (list.getChildCount() == limit) {
+                    Button more = tonalButton("さらに表示");
+                    more.setOnClickListener(v -> {
+                        list.removeView(more);
+                        showMatches(index, limit + BATCH);
+                    });
+                    list.addView(more);
+                    break;
+                }
+                String[] fields = row.split("\t", -1);
+                String label = fields[0] + "  →  " + fields[1];
+                if (fields.length == 3) label += "　次の入力 " + fields[2];
+                TextView item = text(label, 16, theme.text);
+                item.setGravity(Gravity.CENTER_VERTICAL);
+                item.setMinHeight(dp(48));
+                item.setPadding(dp(8), dp(8), dp(8), dp(8));
+                item.setBackground(ripple());
+                item.setFocusable(true);
+                item.setOnClickListener(v -> editRomajiRule(this, index, row));
+                list.addView(item);
+            }
+            if (list.getChildCount() == 0) {
+                list.addView(text("一致する行はありません", 14, theme.subText));
+            }
+        }
+    }
+
+    private EditText romajiField(LinearLayout fields, String label, String value, boolean ascii) {
+        TextView title = new TextView(this);
+        title.setText(label);
+        fields.addView(title);
+        EditText field = new EditText(this);
+        field.setId(View.generateViewId());
+        title.setLabelFor(field.getId());
+        field.setSingleLine(true);
+        field.setImeOptions(EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        // Start in English so Sweet IME can enter the literal keys of its own table.
+        if (ascii) field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        field.setText(value);
+        fields.addView(field);
+        return field;
+    }
+
+    private void editRomajiRule(RomajiRows rows, int index, String original) {
+        boolean editing = index >= 0;
+        String[] values = original.split("\t", -1);
+        ScrollView content = new ScrollView(this);
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(24), dp(8), dp(24), 0);
+        content.addView(fields);
+        EditText input = romajiField(fields, "入力", values[0], true);
+        EditText output = romajiField(fields, "出力", editing ? values[1] : "", false);
+        EditText next = romajiField(fields, "次の入力（任意）", values.length == 3 ? values[2] : "", true);
+        TextView hint = new TextView(this);
+        hint.setText("「次の入力」は変換後に残す文字です。たとえば tt → っ で t を残すと、tta で「った」になります。");
+        fields.addView(hint);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(editing ? "行を編集" : "行を追加")
+                .setView(content)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("キャンセル", null);
+        if (editing) {
+            builder.setNeutralButton("削除", (dialog, which) -> new AlertDialog.Builder(this)
+                    .setTitle("この行を削除しますか？")
+                    .setMessage(values[0] + " → " + values[1])
+                    .setPositiveButton("削除", (confirm, button) -> {
+                        String error = Native.updateRomajiRule(index, original, "", "", "", true);
+                        if (error != null) Toast.makeText(this, error, Toast.LENGTH_SHORT).show();
+                        rows.reload();
+                    })
+                    .setNegativeButton("キャンセル", null)
+                    .show());
+        }
+        AlertDialog dialog = builder.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String error = Native.updateRomajiRule(index, original, input.getText().toString(),
+                    output.getText().toString(), next.getText().toString(), false);
+            if (error != null) {
+                Toast.makeText(this, error, Toast.LENGTH_LONG).show();
+                return;
+            }
+            dialog.dismiss();
+            rows.reload();
+            Toast.makeText(this, "保存しました", Toast.LENGTH_SHORT).show();
+        });
+    }
+
+    private void romajiActions() {
+        new AlertDialog.Builder(this)
+                .setTitle("ローマ字テーブル")
+                .setItems(new String[] {"インポート", "エクスポート", "初期設定に戻す"}, (dialog, which) -> {
+                    if (which == 2) {
+                        new AlertDialog.Builder(this)
+                                .setTitle("ローマ字テーブルを初期設定に戻しますか？")
+                                .setMessage("追加・編集した行はすべて失われます。")
+                                .setPositiveButton("戻す", (confirm, button) -> {
+                                    if (Native.resetRomajiTable()) show(ROMAJI);
+                                    else Toast.makeText(this, "初期設定に戻せませんでした", Toast.LENGTH_SHORT).show();
+                                })
+                                .setNegativeButton("キャンセル", null)
+                                .show();
+                        return;
+                    }
+                    boolean importing = which == 0;
+                    Intent picker = new Intent(importing ? Intent.ACTION_OPEN_DOCUMENT : Intent.ACTION_CREATE_DOCUMENT);
+                    picker.addCategory(Intent.CATEGORY_OPENABLE);
+                    picker.setType(importing ? "*/*" : "text/tab-separated-values");
+                    if (!importing) picker.putExtra(Intent.EXTRA_TITLE, "romaji.tsv");
+                    startActivityForResult(picker, importing ? IMPORT_ROMAJI : EXPORT_ROMAJI);
+                })
+                .show();
+    }
+
+    private void transferRomajiTable(Uri uri, boolean importing) {
+        new Thread(() -> {
+            try {
+                if (importing) {
+                    byte[] data = readRomajiTable(uri);
+                    runOnUiThread(() -> {
+                        if (isFinishing() || isDestroyed() || !ROMAJI.equals(page)) return;
+                        new AlertDialog.Builder(this)
+                                .setTitle("現在の表を置き換えますか？")
+                                .setMessage("Mozc 形式のタブ区切りファイル（入力・出力・次の入力）を読み込みます。"
+                                        + "無効な行は読み飛ばします。")
+                                .setPositiveButton("インポート", (dialog, which) -> {
+                                    String message = Native.importRomajiTable(data);
+                                    Toast.makeText(this, message != null ? message : "読み込めませんでした",
+                                            Toast.LENGTH_LONG).show();
+                                    show(ROMAJI);
+                                })
+                                .setNegativeButton("キャンセル", null)
+                                .show();
+                    });
+                    return;
+                }
+                String table = Native.romajiTable();
+                if (table == null) throw new IOException();
+                try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                    if (out == null) throw new IOException();
+                    out.write(table.getBytes(StandardCharsets.UTF_8));
+                }
+                runOnUiThread(() -> Toast.makeText(this, "書き出しました", Toast.LENGTH_SHORT).show());
+            } catch (IOException | RuntimeException e) {
+                String message = importing ? "読み込めませんでした。1 MiB 以下のファイルを選んでください。"
+                        : "ローマ字テーブルを書き出せませんでした";
+                runOnUiThread(() -> Toast.makeText(this, message, Toast.LENGTH_LONG).show());
+            }
+        }, "sweet-ime-romaji").start();
+    }
+
+    private byte[] readRomajiTable(Uri uri) throws IOException {
+        // Content providers may not report a size. Enforce the engine limit while reading.
+        try (InputStream in = getContentResolver().openInputStream(uri)) {
+            if (in == null) throw new IOException();
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            int count;
+            while ((count = in.read(buffer)) != -1) {
+                if (data.size() + count > 1024 * 1024) throw new IOException();
+                data.write(buffer, 0, count);
+            }
+            return data.toByteArray();
+        }
     }
 
     private void aiPage() {
@@ -569,8 +812,13 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
-        if (request != PICK_FONT || result != RESULT_OK || data == null || data.getData() == null) return;
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
         Uri uri = data.getData();
+        if (request == IMPORT_ROMAJI || request == EXPORT_ROMAJI) {
+            transferRomajiTable(uri, request == IMPORT_ROMAJI);
+            return;
+        }
+        if (request != PICK_FONT) return;
         Context context = getApplicationContext();
         fontImporting = true;
         show(THEME);

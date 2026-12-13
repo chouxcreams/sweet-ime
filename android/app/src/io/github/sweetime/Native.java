@@ -41,6 +41,17 @@ final class Native {
     /** Loads the dictionary; per-user files go under filesDir. */
     static native boolean init(String dictPath, String filesDir);
 
+    /** Set up app-private settings before the keyboard has started. */
+    static native void setFilesDir(String filesDir);
+    /** Saved table or editable defaults as TSV. Null on read failure. */
+    static native String romajiTable();
+    /** Index in the unfiltered table, or -1 to append. Null on success. */
+    static native String updateRomajiRule(int index, String original, String input,
+                                          String output, String next, boolean remove);
+    /** Returns the number of rows imported and skipped, or an error, as a message. */
+    static native String importRomajiTable(byte[] data);
+    static native boolean resetRomajiTable();
+
     /** Resolves config.toml values using the engine defaults (migrating legacy config.txt). */
     static native String resolveEngineOptions(String path);
 

@@ -3,14 +3,14 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use jni::objects::{GlobalRef, JClass, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JClass, JString, JValue};
 use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
-use sweet_engine::{UserDictionary, alpha_feedback, user_dict::DEFAULT_POS};
+use sweet_engine::{UserDictionary, alpha_feedback, paths, romaji, user_dict::DEFAULT_POS};
 
 use super::{
     Context, FIELD, cancel_refine, converter, feedback_debug, init, pack_zenz, refine,
-    refresh_converter,
+    refresh_converter, romaji_table,
 };
 
 fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
@@ -472,6 +472,72 @@ pub unsafe extern "system" fn Java_io_github_sweetime_Native_setPrivate(
 ) {
     let Some(c) = (unsafe { ctx(p) }) else { return };
     guard((), || c.set_private(on != 0));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_setFilesDir(
+    mut env: JNIEnv,
+    _: JClass,
+    files_dir: JString,
+) {
+    let dir = to_string(&mut env, &files_dir);
+    guard((), || super::set_files_dir(&dir));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_romajiTable(
+    mut env: JNIEnv,
+    _: JClass,
+) -> jstring {
+    let table = guard(None, || {
+        Some(romaji::format_rules(&romaji_table::load().ok()?))
+    });
+    to_java(&mut env, table)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_updateRomajiRule(
+    mut env: JNIEnv,
+    _: JClass,
+    index: jint,
+    original: JString,
+    input: JString,
+    output: JString,
+    next: JString,
+    remove: jboolean,
+) -> jstring {
+    let original = to_string(&mut env, &original);
+    let rule = (remove == 0).then(|| romaji::Rule {
+        input: to_string(&mut env, &input),
+        output: to_string(&mut env, &output),
+        next: to_string(&mut env, &next),
+    });
+    let result = guard(
+        Err("ローマ字テーブルを更新できませんでした"),
+        || romaji_table::update(index, &original, rule),
+    );
+    to_java(&mut env, result.err().map(String::from))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_importRomajiTable(
+    mut env: JNIEnv,
+    _: JClass,
+    data: JByteArray,
+) -> jstring {
+    let message = guard(None, || {
+        let bytes = env.convert_byte_array(data).ok()?;
+        Some(romaji_table::import(&bytes).unwrap_or_else(String::from))
+    });
+    to_java(&mut env, message)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_sweetime_Native_resetRomajiTable(
+    _: JNIEnv,
+    _: JClass,
+) -> jboolean {
+    guard(false, || paths::reset_romaji_rules().is_ok()) as jboolean
 }
 
 /// Lists the reading and surface of each user dictionary entry as TSV.
